@@ -47,11 +47,12 @@
 
 <div class="wrap">
   <div class="toolbar">
-    <button id="btnLearn" class="active">📖 Learn Mode</button>
+    <button id="btnExplore" class="active">👆 Touch &amp; Tell</button>
+    <button id="btnLearn">📖 Learn Mode</button>
     <button id="btnPlay">🎯 Touch Game</button>
     <button id="btnPrev">⏮ Prev</button>
     <button id="btnNext">⏭ Next</button>
-    <label class="opt"><input type="checkbox" id="chkAll" checked> Show all names</label>
+    <label class="opt"><input type="checkbox" id="chkAll"> Show all parts</label>
     <label class="opt"><input type="checkbox" id="chkSound" checked> 🔊 Voice</label>
     <label class="opt">🌐 <select id="selLang" style="font:inherit;padding:6px 8px;border-radius:8px;">
       <option value="ar" selected>العربية (Arabic)</option>
@@ -80,6 +81,7 @@
   </div>
 
   <div class="legend">
+    <b>Touch &amp; Tell:</b> touch any part of your body with your hand — its name is shown in writing and spoken aloud.<br>
     <b>Learn Mode:</b> each body part lights up on you, its name is shown in writing and spoken aloud. Stay in view for a few seconds to move to the next part (or use Prev / Next).<br>
     <b>Touch Game:</b> the game says and writes a body part, e.g. "Touch your left knee". Touch it with your hand and hold for a moment. 60 seconds — how many can you get?<br>
     <i>Note: you see yourself as in a mirror, so your left side appears on the left of the screen.</i>
@@ -144,6 +146,7 @@
   let detector = null, running = false, busy = false;
   let kp = {};            // name -> {x,y,score} in mirrored canvas coords
   let mode = 'learn';
+  const explore = { cand:null, since:0, cur:null, until:0 };
   const learn = { i:0, visibleSince:0, spoken:false };
   const game = { active:false, target:null, endAt:0, score:0, holdStart:0, nextAt:0, flash:null, lastTarget:null };
 
@@ -191,7 +194,7 @@
         { modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING });
       $('startOverlay').classList.add('hidden');
       running = true;
-      setMode('learn');
+      setMode('explore');
       loop();
     } catch (e) {
       console.error(e);
@@ -224,6 +227,7 @@
   // ---------- Modes ----------
   function setMode(m) {
     mode = m;
+    $('btnExplore').classList.toggle('active', m === 'explore');
     $('btnLearn').classList.toggle('active', m === 'learn');
     $('btnPlay').classList.toggle('active', m === 'play');
     $('endOverlay').classList.add('hidden');
@@ -232,9 +236,13 @@
       game.active = false;
       learn.i = 0; learn.visibleSince = 0; learn.spoken = false;
       $('btnPrev').disabled = $('btnNext').disabled = false;
+    } else if (m === 'explore') {
+      game.active = false;
+      explore.cand = null; explore.cur = null; explore.since = 0; explore.until = 0;
+      $('btnPrev').disabled = $('btnNext').disabled = true;
     } else {
       startGame();
-      $('btnPrev').disabled = true;
+      $('btnPrev').disabled = true; $('btnNext').disabled = false;
     }
   }
 
@@ -271,6 +279,28 @@
       } else {
         learn.visibleSince = 0; learn.spoken = false;
       }
+    } else if (mode === 'explore') {
+      const sw = visible('left_shoulder') && visible('right_shoulder') ? dist(kp.left_shoulder, kp.right_shoulder) : 150;
+      const radius = Math.max(30, sw * 0.32);
+      let found = null;
+      for (const w of ['left_wrist', 'right_wrist']) {
+        if (!visible(w)) continue;
+        let best = null, bd = 1e9;
+        for (const q of PARTS) {
+          if (q.kp === w) continue;                         // the pointing hand itself
+          if (q.id === w.replace('wrist', 'elbow')) continue; // its own forearm
+          if (!visible(q.kp)) continue;
+          const d = dist(kp[w], kp[q.kp]);
+          if (d < bd) { bd = d; best = q; }
+        }
+        if (best && bd < radius) { found = best; break; }
+      }
+      if (found) {
+        if (explore.cand !== found) { explore.cand = found; explore.since = now; }
+        if (now - explore.since > 350 && explore.cur !== found) { explore.cur = found; sayLearn(found); }
+        if (explore.cur === found) explore.until = now + 2500;
+      } else explore.cand = null;
+      if (explore.cur && now > explore.until) explore.cur = null;
     } else if (game.active) {
       if (now > game.endAt) { endGame(); return; }
       if (game.nextAt) { if (now > game.nextAt) pickTarget(); return; }
@@ -340,7 +370,7 @@
     // skeleton
     ctx.lineWidth = 4; ctx.strokeStyle = '#7fd1ff';
     for (const [a, b] of BONES) {
-      if (visible(a) && visible(b)) { ctx.beginPath(); ctx.moveTo(kp[a].x, kp[a].y); ctx.lineTo(kp[b].x, kp[b].y); ctx.stroke(); }
+      if ($('chkAll').checked && visible(a) && visible(b)) { ctx.beginPath(); ctx.moveTo(kp[a].x, kp[a].y); ctx.lineTo(kp[b].x, kp[b].y); ctx.stroke(); }
     }
     const showAll = $('chkAll').checked;
     const big = $('bigText'), small = $('smallText');
@@ -351,6 +381,7 @@
       for (const p of PARTS) {
         if (!visible(p.kp)) continue;
         const isCur = p === cur;
+        if (!showAll && !isCur) continue;
         drawDot(kp[p.kp], isCur ? '#ffcc29' : '#3ddc97', isCur ? 9 : 6, isCur);
         if (isCur) drawLabel(nm(p), kp[p.kp].x, kp[p.kp].y, '#ffcc29', 26);
         else if (showAll) drawLabel(nm(p), kp[p.kp].x, kp[p.kp].y, '#3ddc97', 15);
@@ -360,11 +391,26 @@
         : T(`أَظْهِرْ ${cur.acc} لِلْكَامِيرَا`, `Move so the camera can see ${en(cur)}`);
       hl.textContent = T(`الجُزْءُ ${learn.i + 1} مِنْ ${PARTS.length}`, `Part ${learn.i + 1} of ${PARTS.length}`);
       hr.textContent = '';
+    } else if (mode === 'explore') {
+      const cur = explore.cur;
+      for (const q of PARTS) {
+        if (!visible(q.kp)) continue;
+        const isC = q === cur;
+        if (!showAll && !isC) continue;
+        drawDot(kp[q.kp], isC ? '#ffcc29' : '#7fd1ff', isC ? 9 : 6, isC);
+        if (isC) drawLabel(nm(q), kp[q.kp].x, kp[q.kp].y, '#ffcc29', 26);
+        else drawLabel(nm(q), kp[q.kp].x, kp[q.kp].y, '#7fd1ff', 13);
+      }
+      big.textContent = cur ? nm(cur) : T('المِسْ جُزْءًا مِنْ جِسْمِكَ', 'Touch a part of your body');
+      small.textContent = cur ? (lang === 'ar' ? '' : `This is ${en(cur)}`)
+        : T('بِيَدِكَ وَسَأَقُولُ لَكَ اسْمَهُ', 'with your hand and I will tell you its name');
+      hl.textContent = ''; hr.textContent = '';
     } else if (game.active) {
       const t = game.target;
       for (const p of PARTS) {
         if (!visible(p.kp)) continue;
         const isT = p === t;
+        if (!showAll && !isT && game.flash !== p) continue;
         drawDot(kp[p.kp], game.flash === p ? '#3ddc97' : isT && !game.nextAt ? '#ffcc29' : '#7fd1ff', 6, game.flash === p);
         if (game.flash === p) drawLabel(nm(p) + ' ✔', kp[p.kp].x, kp[p.kp].y, '#3ddc97', 28);
         else if (showAll && !isT) drawLabel(nm(p), kp[p.kp].x, kp[p.kp].y, '#7fd1ff', 13);
@@ -389,6 +435,7 @@
 
   // ---------- Events ----------
   $('btnStart').onclick = start;
+  $('btnExplore').onclick = () => setMode('explore');
   $('btnLearn').onclick = () => setMode('learn');
   $('btnPlay').onclick = () => setMode('play');
   $('btnAgain').onclick = () => setMode('play');
